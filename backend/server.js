@@ -2,6 +2,7 @@ const express = require("express");
 const cors = require("cors");
 const { Pool } = require("pg");
 const jwt = require("jsonwebtoken");
+const bcrypt = require("bcrypt");
 require("dotenv").config();
 
 const adminMiddleware = require("./middleware/admin");
@@ -413,6 +414,313 @@ app.get("/api/orders/:id", authenticateToken, async (req, res) => {
   }
 });
 
+const riderMiddleware = require("./middleware/rider");
+
+// ================= RIDER: ASSIGNED ORDERS =================
+
+app.get("/api/rider/orders", riderMiddleware, async (req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT
+         o.id,
+         o.customer_name,
+         o.phone,
+         o.delivery_address,
+         o.city,
+         o.pincode,
+         o.total_amount,
+         o.status,
+         o.rider_accepted,
+         o.created_at,
+         COALESCE(
+           json_agg(
+             json_build_object(
+               'product_name', p.name,
+               'quantity', oi.quantity,
+               'price', oi.unit_price
+             )
+           ) FILTER (WHERE oi.id IS NOT NULL),
+           '[]'
+         ) AS items
+       FROM orders o
+       LEFT JOIN order_items oi ON oi.order_id = o.id
+       LEFT JOIN products p ON p.id = oi.product_id
+       WHERE o.rider_id = $1
+       GROUP BY o.id
+       ORDER BY o.created_at DESC`,
+      [req.user.id]
+    );
+
+    res.json({
+      success: true,
+      orders: result.rows,
+    });
+  } catch (error) {
+    console.error("Rider orders error:", error.message);
+
+    res.status(500).json({
+      success: false,
+      message: "Could not fetch assigned orders",
+    });
+  }
+});
+
+// ================= RIDER: ORDER ACTIONS =================
+
+// ACCEPT ASSIGNED ORDER
+app.patch("/api/rider/orders/:id/accept", riderMiddleware, async (req, res) => {
+  try {
+    const result = await pool.query(
+      `UPDATE orders
+       SET rider_accepted = TRUE
+       WHERE id = $1
+         AND rider_id = $2
+         AND rider_accepted = FALSE
+         AND status NOT IN ('Delivered', 'Cancelled')
+       RETURNING id, status, rider_accepted`,
+      [req.params.id, req.user.id]
+    );
+
+    if (result.rowCount === 0) {
+      return res.status(400).json({
+        success: false,
+        message: "Order unavailable, already accepted, or not assigned to you",
+      });
+    }
+
+    res.json({
+      success: true,
+      message: "Order accepted",
+      order: result.rows[0],
+    });
+  } catch (error) {
+    console.error("Accept order error:", error.message);
+    res.status(500).json({
+      success: false,
+      message: "Could not accept order",
+    });
+  }
+});
+
+// MARK OUT FOR DELIVERY
+app.patch("/api/rider/orders/:id/out-for-delivery", riderMiddleware, async (req, res) => {
+  try {
+    const result = await pool.query(
+      `UPDATE orders
+       SET status = 'Out for Delivery'
+       WHERE id = $1
+         AND rider_id = $2
+         AND rider_accepted = TRUE
+         AND status = 'Processing'
+       RETURNING id, status`,
+      [req.params.id, req.user.id]
+    );
+
+    if (result.rowCount === 0) {
+      return res.status(400).json({
+        success: false,
+        message: "Order must be assigned to you, accepted, and processing",
+      });
+    }
+
+    res.json({
+      success: true,
+      message: "Order is out for delivery",
+      order: result.rows[0],
+    });
+  } catch (error) {
+    console.error("Out for delivery error:", error.message);
+    res.status(500).json({
+      success: false,
+      message: "Could not update order",
+    });
+  }
+});
+
+// MARK DELIVERED
+app.patch("/api/rider/orders/:id/delivered", riderMiddleware, async (req, res) => {
+  try {
+    const result = await pool.query(
+      `UPDATE orders
+       SET status = 'Delivered'
+       WHERE id = $1
+         AND rider_id = $2
+         AND status = 'Out for Delivery'
+       RETURNING id, status`,
+      [req.params.id, req.user.id]
+    );
+
+    if (result.rowCount === 0) {
+      return res.status(400).json({
+        success: false,
+        message: "Only your out-for-delivery orders can be marked delivered",
+      });
+    }
+
+    res.json({
+      success: true,
+      message: "Order delivered successfully",
+      order: result.rows[0],
+    });
+  } catch (error) {
+    console.error("Delivered error:", error.message);
+    res.status(500).json({
+      success: false,
+      message: "Could not update order",
+    });
+  }
+});
+
+// ================= ADMIN: RIDER MANAGEMENT =================
+
+// ASSIGN RIDER TO ORDER
+app.patch("/api/admin/orders/:id/assign-rider", adminMiddleware, async (req, res) => {
+  try {
+    const { rider_id } = req.body;
+    const orderId = req.params.id;
+
+    if (!rider_id) {
+      return res.status(400).json({
+        success: false,
+        message: "Rider ID is required",
+      });
+    }
+
+    const rider = await pool.query(
+      "SELECT id FROM users WHERE id = $1 AND role = 'rider'",
+      [rider_id]
+    );
+
+    if (rider.rows.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: "Rider not found",
+      });
+    }
+
+    const order = await pool.query(
+      "SELECT id, status FROM orders WHERE id = $1",
+      [orderId]
+    );
+
+    if (order.rows.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: "Order not found",
+      });
+    }
+
+    if (["Delivered", "Cancelled"].includes(order.rows[0].status)) {
+      return res.status(400).json({
+        success: false,
+        message: "Cannot assign rider to completed or cancelled order",
+      });
+    }
+
+    const result = await pool.query(
+      `UPDATE orders
+       SET rider_id = $1
+       WHERE id = $2
+       RETURNING id, rider_id, status`,
+      [rider_id, orderId]
+    );
+
+    res.json({
+      success: true,
+      message: "Rider assigned successfully",
+      order: result.rows[0],
+    });
+  } catch (error) {
+    console.error("Assign rider error:", error.message);
+
+    res.status(500).json({
+      success: false,
+      message: "Could not assign rider",
+    });
+  }
+});
+
+// CREATE RIDER
+app.post("/api/admin/riders", adminMiddleware, async (req, res) => {
+  try {
+    const { name, email, password } = req.body || {};
+
+    if (
+      typeof name !== "string" ||
+      !name.trim() ||
+      typeof email !== "string" ||
+      !email.trim() ||
+      typeof password !== "string" ||
+      password.length < 8
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Name, valid email and password (minimum 8 characters) are required",
+      });
+    }
+
+    const normalizedEmail = email.trim().toLowerCase();
+
+    const existing = await pool.query(
+      "SELECT id FROM users WHERE email = $1",
+      [normalizedEmail]
+    );
+
+    if (existing.rows.length > 0) {
+      return res.status(409).json({
+        success: false,
+        message: "Email already registered",
+      });
+    }
+
+    const passwordHash = await bcrypt.hash(password, 12);
+
+    const result = await pool.query(
+      `INSERT INTO users (name, email, password_hash, role)
+       VALUES ($1, $2, $3, 'rider')
+       RETURNING id, name, email, role, created_at`,
+      [name.trim(), normalizedEmail, passwordHash]
+    );
+
+    return res.status(201).json({
+      success: true,
+      message: "Rider account created successfully",
+      rider: result.rows[0],
+    });
+  } catch (error) {
+    console.error("Create rider error:", error.message);
+
+    return res.status(500).json({
+      success: false,
+      message: "Could not create rider account",
+    });
+  }
+});
+
+// GET ALL RIDERS
+app.get("/api/admin/riders", adminMiddleware, async (req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT id, name, email, role, created_at
+       FROM users
+       WHERE role = 'rider'
+       ORDER BY created_at DESC`
+    );
+
+    res.json({
+      success: true,
+      riders: result.rows,
+    });
+  } catch (error) {
+    console.error("Fetch riders error:", error.message);
+
+    res.status(500).json({
+      success: false,
+      message: "Could not fetch riders",
+    });
+  }
+});
+
 // ================= ADMIN: GET ALL ORDERS =================
 
 app.get("/api/admin/orders", adminMiddleware, async (req, res) => {
@@ -428,6 +736,7 @@ app.get("/api/admin/orders", adminMiddleware, async (req, res) => {
          o.pincode,
          o.total_amount,
          o.status,
+         o.rider_id,
          o.created_at,
          COALESCE(
            (

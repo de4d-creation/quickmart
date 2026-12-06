@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import "./App.css";
 import AuthModal from "./AuthModal";
+import RiderDashboard from "./RiderDashboard";
 
 const API_URL = "http://localhost:5000/api/products";
 
@@ -41,6 +42,7 @@ export default function App() {
   const [orders, setOrders] = useState([]);
   const [adminOpen, setAdminOpen] = useState(false);
   const [adminOrders, setAdminOrders] = useState([]);
+  const [adminRiders, setAdminRiders] = useState([]);
   const [adminLoading, setAdminLoading] = useState(false);
   const [adminError, setAdminError] = useState("");
   const [updatingOrderId, setUpdatingOrderId] = useState(null);
@@ -301,7 +303,7 @@ export default function App() {
 
   // ================= ADMIN: LOAD ORDERS =================
 
-  async function loadAdminOrders() {
+  async function loadAdminOrders() {  
     const token = localStorage.getItem("quickmart_token");
 
     if (!token) {
@@ -335,12 +337,39 @@ export default function App() {
       );
 
       setAdminOpen(true);
+      await loadAdminRiders();
     } catch (err) {
       setAdminError(
         err.message || "Unable to load admin orders."
       );
     } finally {
       setAdminLoading(false);
+    }
+  }
+
+  async function loadAdminRiders() {
+    const token = localStorage.getItem("quickmart_token");
+
+    try {
+     const response = await fetch("http://localhost:5000/api/admin/riders", {
+       headers: {
+         Authorization: `Bearer ${token}`,
+       },
+      });
+
+      const data = await response.json();
+
+      if (response.ok) {
+        setAdminRiders(
+          Array.isArray(data) ? data :
+          Array.isArray(data.riders) ? data.riders :
+          Array.isArray(data.users) ? data.users : []
+        );
+      } else {
+        setAdminError(data.message || "Failed to load riders");
+      }
+    } catch (error) {
+    setAdminError(error.message);
     }
   }
 
@@ -623,6 +652,39 @@ export default function App() {
       );
     } finally {
       setUpdatingOrderId(null);
+    }
+  }
+  async function assignRider(orderId, riderId) {
+    const token = localStorage.getItem("quickmart_token");
+    if (!token) {
+      setAuthOpen(true);
+      return;
+    }
+
+    try {
+      const response = await fetch(
+        `http://localhost:5000/api/admin/orders/${orderId}/assign-rider`,
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            rider_id: Number(riderId),
+          }),
+        }
+      );
+
+      const result = await response.json();
+
+      if (!response.ok || !result.success) {
+        throw new Error(result.message || "Failed to assign rider");
+      }
+
+      await loadAdminOrders();
+    } catch (error) {
+      setAdminError(error.message || "Failed to assign rider");
     }
   }
 
@@ -937,6 +999,10 @@ export default function App() {
   }, [adminOrders]);
 
   // ================= MAIN UI =================
+
+  if (currentUser?.role === "rider") {
+  return <RiderDashboard onLogout={handleLogout} />;
+  }
 
   return (
     <div className="qm-app">
@@ -2726,6 +2792,33 @@ export default function App() {
                         </option>
                         <option value="Delivered">Delivered</option>
                         <option value="Cancelled">Cancelled</option>
+                      </select>
+                    </label>
+
+                    <label style={{ display: "block", marginTop: 16, fontWeight: 700 }}>
+                      Assign Rider
+
+                      <select
+                        value={order.rider_id || ""}
+                        onChange={(e) => {
+                          const riderId = e.target.value;
+                          if (riderId) assignRider(order.id, riderId);
+                        }}
+                        style={{
+                          display: "block",
+                          width: "100%",
+                          padding: 12,
+                          marginTop: 8,
+                          borderRadius: 10,
+                        }}
+                      >
+                        <option value="">Select a rider</option>
+
+                        {adminRiders.map((rider) => (
+                          <option key={rider.id} value={rider.id}>
+                            {rider.name} — {rider.email}
+                          </option>
+                        ))}
                       </select>
                     </label>
 
